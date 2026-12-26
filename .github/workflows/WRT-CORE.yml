@@ -503,7 +503,7 @@ jobs:
           tag_name: ${{env.WRT_CONFIG}}-${{env.WRT_INFO}}-${{env.WRT_BRANCH}}-${{env.WRT_DATE}}
           files: ./wrt/upload/*.*
           body: |
-            BCM685XX（${{env.WRT_CONFIG}}）固件，请按需选择 `sysupgrade` 或 `initramfs-recovery` 刷入。
+            BCM685XX（${{env.WRT_CONFIG}}）固件，请按需刷入。
 
             源码：${{env.WRT_REPO}}
             分支：${{env.WRT_BRANCH}}
