@@ -138,6 +138,21 @@ jobs:
         working-directory: src/bcm685xx-uboot
         run: |
           set -euo pipefail
+          # Upstream .gitattributes (* text eol=lf) mangles CR/LF bytes inside committed gzipped httpd-page.html.
+          # Always regenerate it cleanly from httpd-page-src.html via pack-page.py and verify gzip CRC.
+          python3 net/lwip/pack-page.py
+          python3 - <<'PY'
+          import gzip, pathlib
+          raw = pathlib.Path("net/lwip/httpd-page.html").read_bytes()
+          sep = raw.find(b"\r\n\r\n")
+          assert sep > 0, "missing CRLF HTTP header separator in httpd-page.html"
+          hdr = raw[:sep].decode("ascii")
+          body = raw[sep + 4:]
+          assert f"Content-Length: {len(body)}" in hdr, "Content-Length mismatch"
+          html = gzip.decompress(body).decode("utf-8")
+          assert "正在读取设备信息" in html and "</script>" in html
+          print(f"Verified httpd-page.html: header={sep+4} B, gzip={len(body)} B, html={len(html)} chars")
+          PY
           make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- "$UBOOT_DEFCONFIG"
           make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
 
