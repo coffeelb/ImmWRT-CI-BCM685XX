@@ -36,9 +36,14 @@ permissions:
   contents: write
 
 jobs:
-  build-tools:
-    name: Build TEWA-1108V Flash Tools & U-Boot
+  build-linux:
+    name: Build Router ARM64, Linux PC & U-Boot
     runs-on: ubuntu-24.04
+    outputs:
+      build_date: ${{ steps.meta.outputs.build_date }}
+      factory_hash: ${{ steps.clone.outputs.factory_hash }}
+      migration_hash: ${{ steps.clone.outputs.migration_hash }}
+      uboot_hash: ${{ steps.clone.outputs.uboot_hash }}
     env:
       FACTORY_REF: ${{ inputs.FACTORY_REF || 'main' }}
       MIGRATION_REF: ${{ inputs.MIGRATION_REF || 'main' }}
@@ -47,31 +52,31 @@ jobs:
       RUN_TESTS: ${{ inputs.RUN_TESTS }}
     steps:
       - name: Initialize Environment
+        id: meta
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
           sudo timedatectl set-timezone "Asia/Shanghai"
-          echo "BUILD_DATE=$(date +"%y.%m.%d-%H.%M.%S")" >> "$GITHUB_ENV"
+          echo "build_date=$(date +"%y.%m.%d-%H.%M.%S")" >> "$GITHUB_OUTPUT"
 
           sudo apt-get -yqq update
           sudo apt-get install -y --no-install-recommends \
             bc bison device-tree-compiler flex gcc-aarch64-linux-gnu \
-            gcc-mingw-w64-x86-64 libgnutls28-dev libssl-dev python3-pyelftools \
+            libgnutls28-dev libssl-dev python3-pyelftools \
             python3-setuptools swig uuid-dev zip
 
           rustup toolchain install stable
           rustup default stable
           rustup target add \
             aarch64-unknown-linux-musl \
-            x86_64-pc-windows-gnu \
             x86_64-unknown-linux-musl
           rustc --version
           cargo --version
           aarch64-linux-gnu-gcc --version | head -n 1
-          x86_64-w64-mingw32-gcc --version | head -n 1
 
       - name: Clone Upstream Repositories
+        id: clone
         run: |
           set -euo pipefail
           mkdir -p src
@@ -90,11 +95,11 @@ jobs:
           clone_ref "crysister/bcm685xx-migration-tools" "$MIGRATION_REF" "src/bcm685xx-migration-tools"
           clone_ref "crysister/bcm685xx-uboot" "$UBOOT_REF" "src/bcm685xx-uboot"
 
-          echo "FACTORY_HASH=$(git -C src/bcm685xx-factory rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "MIGRATION_HASH=$(git -C src/bcm685xx-migration-tools rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "UBOOT_HASH=$(git -C src/bcm685xx-uboot rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "factory_hash=$(git -C src/bcm685xx-factory rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "migration_hash=$(git -C src/bcm685xx-migration-tools rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "uboot_hash=$(git -C src/bcm685xx-uboot rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Build bcm685xx-factory (Router ARM64 + PC Windows/Linux)
+      - name: Build bcm685xx-factory (Router ARM64 + Linux PC)
         working-directory: src/bcm685xx-factory
         run: |
           set -euo pipefail
@@ -102,7 +107,6 @@ jobs:
             cargo test
           fi
           cargo build --release --target aarch64-unknown-linux-musl
-          cargo build --release --target x86_64-pc-windows-gnu
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
             cargo build --release --target x86_64-unknown-linux-musl
 
@@ -122,33 +126,30 @@ jobs:
           make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- "$UBOOT_DEFCONFIG"
           make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
 
-      - name: Verify & Package Artifacts
+      - name: Verify Linux & U-Boot Artifacts
         run: |
           set -euo pipefail
-          mkdir -p release
-          cp src/bcm685xx-factory/target/aarch64-unknown-linux-musl/release/bcm685xx-factory release/
-          cp src/bcm685xx-factory/target/x86_64-pc-windows-gnu/release/bcm685xx-factory.exe release/bcm685xx-factory-windows-x86_64.exe
-          cp src/bcm685xx-factory/target/x86_64-unknown-linux-musl/release/bcm685xx-factory release/bcm685xx-factory-linux-x86_64
-          cp src/bcm685xx-migration-tools/target/aarch64-unknown-linux-musl/release/bcm685xx-migration-tools release/
-          cp src/bcm685xx-uboot/build/u-boot.bin release/
+          mkdir -p out-linux
+          cp src/bcm685xx-factory/target/aarch64-unknown-linux-musl/release/bcm685xx-factory out-linux/
+          cp src/bcm685xx-factory/target/x86_64-unknown-linux-musl/release/bcm685xx-factory out-linux/bcm685xx-factory-linux-x86_64
+          cp src/bcm685xx-migration-tools/target/aarch64-unknown-linux-musl/release/bcm685xx-migration-tools out-linux/
+          cp src/bcm685xx-uboot/build/u-boot.bin out-linux/
           chmod +x \
-            release/bcm685xx-factory \
-            release/bcm685xx-factory-linux-x86_64 \
-            release/bcm685xx-migration-tools
+            out-linux/bcm685xx-factory \
+            out-linux/bcm685xx-factory-linux-x86_64 \
+            out-linux/bcm685xx-migration-tools
 
           file \
-            release/bcm685xx-factory \
-            release/bcm685xx-factory-windows-x86_64.exe \
-            release/bcm685xx-factory-linux-x86_64 \
-            release/bcm685xx-migration-tools \
-            release/u-boot.bin
-          file release/bcm685xx-factory | grep -q "ARM aarch64.*statically linked"
-          file release/bcm685xx-factory-windows-x86_64.exe | grep -q "PE32+ executable.*x86-64.*MS Windows"
-          file release/bcm685xx-factory-linux-x86_64 | grep -q "x86-64.*static"
-          file release/bcm685xx-migration-tools | grep -q "ARM aarch64.*statically linked"
-          ./release/bcm685xx-factory-linux-x86_64 --version
+            out-linux/bcm685xx-factory \
+            out-linux/bcm685xx-factory-linux-x86_64 \
+            out-linux/bcm685xx-migration-tools \
+            out-linux/u-boot.bin
+          file out-linux/bcm685xx-factory | grep -q "ARM aarch64.*statically linked"
+          file out-linux/bcm685xx-factory-linux-x86_64 | grep -q "x86-64.*static"
+          file out-linux/bcm685xx-migration-tools | grep -q "ARM aarch64.*statically linked"
+          ./out-linux/bcm685xx-factory-linux-x86_64 --version
 
-          python3 - release/u-boot.bin <<'PY'
+          python3 - out-linux/u-boot.bin <<'PY'
           import struct, sys
           data = open(sys.argv[1], "rb").read()
           size = len(data)
@@ -173,6 +174,90 @@ jobs:
           assert ok, "embedded BCM685xx FDT not found"
           print(f"u-boot.bin verified: {size} bytes, entry=0x{w0:08x}")
           PY
+
+      - name: Upload Linux & U-Boot Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-and-uboot
+          path: out-linux/
+
+  build-windows:
+    name: Build Windows PC bcm685xx-factory (Native MSVC)
+    runs-on: windows-latest
+    env:
+      FACTORY_REF: ${{ inputs.FACTORY_REF || 'main' }}
+      RUN_TESTS: ${{ inputs.RUN_TESTS }}
+    steps:
+      - name: Clone bcm685xx-factory
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "$FACTORY_REF" "https://github.com/crysister/bcm685xx-factory.git" src/bcm685xx-factory 2>/dev/null || {
+            git clone "https://github.com/crysister/bcm685xx-factory.git" src/bcm685xx-factory
+            git -C src/bcm685xx-factory checkout "$FACTORY_REF"
+          }
+
+      - name: Build & Smoke-Test Windows Native Static Binary
+        working-directory: src/bcm685xx-factory
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustc --version
+          cargo --version
+          if ($env:RUN_TESTS -eq "true") {
+            cargo test --target x86_64-pc-windows-msvc
+          }
+          cargo build --release --target x86_64-pc-windows-msvc
+
+          New-Item -ItemType Directory -Force -Path ..\..\out-windows | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\bcm685xx-factory.exe ..\..\out-windows\bcm685xx-factory-windows-x86_64.exe
+
+          # Live smoke-test on real Windows runner to guarantee clean execution and stdout output
+          $ver = & ..\..\out-windows\bcm685xx-factory-windows-x86_64.exe --version
+          if ($LASTEXITCODE -ne 0 -or -not ($ver -match "^bcm685xx-factory ")) {
+            throw "Windows binary smoke test failed: exit=$LASTEXITCODE output='$ver'"
+          }
+          Write-Host "Verified Windows binary version: $ver"
+          & ..\..\out-windows\bcm685xx-factory-windows-x86_64.exe --help | Select-Object -First 5
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows binary --help failed: exit=$LASTEXITCODE"
+          }
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-pc
+          path: out-windows/
+
+  publish:
+    name: Package & Publish Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    env:
+      BUILD_DATE: ${{ needs.build-linux.outputs.build_date }}
+      FACTORY_REF: ${{ inputs.FACTORY_REF || 'main' }}
+      MIGRATION_REF: ${{ inputs.MIGRATION_REF || 'main' }}
+      UBOOT_REF: ${{ inputs.UBOOT_REF || 'main' }}
+      UBOOT_DEFCONFIG: ${{ inputs.UBOOT_DEFCONFIG || 'tewa_1108v_defconfig' }}
+      FACTORY_HASH: ${{ needs.build-linux.outputs.factory_hash }}
+      MIGRATION_HASH: ${{ needs.build-linux.outputs.migration_hash }}
+      UBOOT_HASH: ${{ needs.build-linux.outputs.uboot_hash }}
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Package & Compute Checksums
+        run: |
+          set -euo pipefail
+          chmod +x \
+            release/bcm685xx-factory \
+            release/bcm685xx-factory-linux-x86_64 \
+            release/bcm685xx-migration-tools
 
           (
             cd release
@@ -220,7 +305,7 @@ jobs:
 
             ### 文件说明
             - `bcm685xx-factory`：**路由器版**（`aarch64-unknown-linux-musl` 静态可执行文件，在光猫原厂/ImmortalWrt 内一键 `backup` 备份 `factory.bin`）
-            - `bcm685xx-factory-windows-x86_64.exe`：**Windows PC 离线版**（免运行库单文件，在 CMD/PowerShell 中离线 `build` / `inspect` / `extract` / `unpack-ubifs`）
+            - `bcm685xx-factory-windows-x86_64.exe`：**Windows PC 离线版**（原生 MSVC 静态 CRT 编译并通过实机冒烟测试，在 CMD/PowerShell 中离线 `build` / `inspect` / `extract` / `unpack-ubifs`）
             - `bcm685xx-factory-linux-x86_64`：**Linux PC 离线版**（`x86_64-unknown-linux-musl` 静态可执行文件）
             - `bcm685xx-migration-tools`：**路由器版**（`aarch64-unknown-linux-musl` 静态可执行文件，免拆机迁移工具，3333 端口 Web 向导）
             - `u-boot.bin`：TEWA-1108V 专用 U-Boot 2026.07（不死 Web 恢复 `192.168.1.1`，支持四口含 2.5G 与双系统切换）
