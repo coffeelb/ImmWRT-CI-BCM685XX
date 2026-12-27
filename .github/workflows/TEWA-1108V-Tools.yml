@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 coffeelb
+
+name: TEWA-1108V-Tools
+
+on:
+  workflow_dispatch:
+    inputs:
+      FACTORY_REF:
+        description: 'bcm685xx-factory 分支 / Tag / 提交'
+        default: 'main'
+        required: false
+        type: string
+      MIGRATION_REF:
+        description: 'bcm685xx-migration-tools 分支 / Tag / 提交'
+        default: 'main'
+        required: false
+        type: string
+      UBOOT_REF:
+        description: 'bcm685xx-uboot 分支 / Tag / 提交'
+        default: 'main'
+        required: false
+        type: string
+      UBOOT_DEFCONFIG:
+        description: 'U-Boot defconfig 配置名'
+        default: 'tewa_1108v_defconfig'
+        required: false
+        type: string
+      RUN_TESTS:
+        description: '编译前运行 Rust 单元测试'
+        default: true
+        required: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-tools:
+    name: Build TEWA-1108V Flash Tools & U-Boot
+    runs-on: ubuntu-24.04
+    env:
+      FACTORY_REF: ${{ inputs.FACTORY_REF || 'main' }}
+      MIGRATION_REF: ${{ inputs.MIGRATION_REF || 'main' }}
+      UBOOT_REF: ${{ inputs.UBOOT_REF || 'main' }}
+      UBOOT_DEFCONFIG: ${{ inputs.UBOOT_DEFCONFIG || 'tewa_1108v_defconfig' }}
+      RUN_TESTS: ${{ inputs.RUN_TESTS }}
+    steps:
+      - name: Initialize Environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo timedatectl set-timezone "Asia/Shanghai"
+          echo "BUILD_DATE=$(date +"%y.%m.%d-%H.%M.%S")" >> "$GITHUB_ENV"
+
+          sudo apt-get -yqq update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison device-tree-compiler flex gcc-aarch64-linux-gnu \
+            libgnutls28-dev libssl-dev python3-pyelftools python3-setuptools \
+            swig uuid-dev zip
+
+          rustup toolchain install stable --target aarch64-unknown-linux-musl
+          rustup default stable
+          rustc --version
+          cargo --version
+          aarch64-linux-gnu-gcc --version | head -n 1
+
+      - name: Clone Upstream Repositories
+        run: |
+          set -euo pipefail
+          mkdir -p src
+
+          clone_ref() {
+            local repo="$1"
+            local ref="$2"
+            local dir="$3"
+            git clone --depth=1 --branch "$ref" "https://github.com/${repo}.git" "$dir" 2>/dev/null || {
+              git clone "https://github.com/${repo}.git" "$dir"
+              git -C "$dir" checkout "$ref"
+            }
+          }
+
+          clone_ref "crysister/bcm685xx-factory" "$FACTORY_REF" "src/bcm685xx-factory"
+          clone_ref "crysister/bcm685xx-migration-tools" "$MIGRATION_REF" "src/bcm685xx-migration-tools"
+          clone_ref "crysister/bcm685xx-uboot" "$UBOOT_REF" "src/bcm685xx-uboot"
+
+          echo "FACTORY_HASH=$(git -C src/bcm685xx-factory rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "MIGRATION_HASH=$(git -C src/bcm685xx-migration-tools rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "UBOOT_HASH=$(git -C src/bcm685xx-uboot rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build bcm685xx-factory (aarch64-musl)
+        working-directory: src/bcm685xx-factory
+        run: |
+          set -euo pipefail
+          if [ "$RUN_TESTS" = "true" ]; then
+            cargo test
+          fi
+          cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Build bcm685xx-migration-tools (aarch64-musl)
+        working-directory: src/bcm685xx-migration-tools
+        run: |
+          set -euo pipefail
+          if [ "$RUN_TESTS" = "true" ]; then
+            cargo test
+          fi
+          cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Build bcm685xx-uboot
+        working-directory: src/bcm685xx-uboot
+        run: |
+          set -euo pipefail
+          make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- "$UBOOT_DEFCONFIG"
+          make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
+
+      - name: Verify & Package Artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp src/bcm685xx-factory/target/aarch64-unknown-linux-musl/release/bcm685xx-factory release/
+          cp src/bcm685xx-migration-tools/target/aarch64-unknown-linux-musl/release/bcm685xx-migration-tools release/
+          cp src/bcm685xx-uboot/build/u-boot.bin release/
+          chmod +x release/bcm685xx-factory release/bcm685xx-migration-tools
+
+          file release/bcm685xx-factory release/bcm685xx-migration-tools release/u-boot.bin
+          file release/bcm685xx-factory | grep -q "ARM aarch64.*statically linked"
+          file release/bcm685xx-migration-tools | grep -q "ARM aarch64.*statically linked"
+
+          python3 - release/u-boot.bin <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          size = len(data)
+          assert 64 * 1024 <= size <= (12 * 1024 * 1024) // 10, f"invalid size: {size}"
+          w0 = struct.unpack_from("<I", data, 0)[0]
+          assert (w0 & 0xFC000000) == 0x14000000, f"bad entry opcode: 0x{w0:08x}"
+          assert b"U-Boot " in data, "missing U-Boot banner"
+          magic = b"\xd0\x0d\xfe\xed"
+          pos, ok = 0, False
+          compats = (b"brcm,bcm96856", b"brcm,bcm6856", b"brcm,bcm96858", b"brcm,bcm6858", b"brcm,bcm96855", b"brcm,bcm6855")
+          while True:
+              pos = data.find(magic, pos)
+              if pos == -1 or pos + 8 > size:
+                  break
+              totalsize = struct.unpack_from(">I", data, pos + 4)[0]
+              if 64 <= totalsize <= size - pos:
+                  blob = data[pos:pos + totalsize]
+                  if any(c in blob for c in compats):
+                      ok = True
+                      break
+              pos += 4
+          assert ok, "embedded BCM685xx FDT not found"
+          print(f"u-boot.bin verified: {size} bytes, entry=0x{w0:08x}")
+          PY
+
+          (
+            cd release
+            sha256sum bcm685xx-factory bcm685xx-migration-tools u-boot.bin | tee SHA256SUMS.txt
+            zip -q tewa-1108v-flash-kit.zip bcm685xx-factory bcm685xx-migration-tools u-boot.bin SHA256SUMS.txt
+          )
+
+          {
+            echo "SHA256_BLOCK<<EOF"
+            cat release/SHA256SUMS.txt
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@master
+        with:
+          tag_name: TEWA-1108V-Tools-${{ env.BUILD_DATE }}
+          name: TEWA-1108V-Tools-${{ env.BUILD_DATE }}
+          files: |
+            release/bcm685xx-factory
+            release/bcm685xx-migration-tools
+            release/u-boot.bin
+            release/SHA256SUMS.txt
+            release/tewa-1108v-flash-kit.zip
+          body: |
+            天邑 TEWA-1108V (Broadcom BCM68560_B1) 免拆机刷机工具套件（纯源码自动编译）。
+
+            ### 源码与提交
+            - `bcm685xx-factory`：https://github.com/crysister/bcm685xx-factory (`${{ env.FACTORY_REF }}` @ `${{ env.FACTORY_HASH }}`)
+            - `bcm685xx-migration-tools`：https://github.com/crysister/bcm685xx-migration-tools (`${{ env.MIGRATION_REF }}` @ `${{ env.MIGRATION_HASH }}`)
+            - `bcm685xx-uboot`：https://github.com/crysister/bcm685xx-uboot (`${{ env.UBOOT_REF }}` @ `${{ env.UBOOT_HASH }}`，`${{ env.UBOOT_DEFCONFIG }}`)
+
+            ### 文件说明
+            - `bcm685xx-factory`：`aarch64-unknown-linux-musl` 静态可执行文件（光猫原厂系统内备份 `factory.bin` 与原厂分区）
+            - `bcm685xx-migration-tools`：`aarch64-unknown-linux-musl` 静态可执行文件（免拆机迁移工具，3333 端口 Web 向导）
+            - `u-boot.bin`：TEWA-1108V 专用 U-Boot 2026.07（不死 Web 恢复 `192.168.1.1`，支持四口含 2.5G 与双系统切换）
+            - `tewa-1108v-flash-kit.zip`：以上三文件 + `SHA256SUMS.txt` 一键打包
+
+            ### SHA-256
+            ```text
+            ${{ env.SHA256_BLOCK }}
+            ```
