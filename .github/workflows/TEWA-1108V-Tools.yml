@@ -114,6 +114,21 @@ jobs:
         working-directory: src/bcm685xx-migration-tools
         run: |
           set -euo pipefail
+          # Upstream fix: Linux kernel exposes LEB size at /sys/class/ubi/ubi0/eraseblock_size (not leb_size).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/ubi.rs")
+          s = p.read_text()
+          old = '    let leb_size = read_sysfs_u64(base, "leb_size")\n        .map_err(|e| format!("Reading ubi0 leb_size failed: {e}"))?;'
+          new = '    let leb_size = read_sysfs_u64(base, "eraseblock_size")\n        .or_else(|_| read_sysfs_u64(base, "leb_size"))\n        .map_err(|e| format!("Reading ubi0 eraseblock_size/leb_size failed: {e}"))?;'
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+              print("Patched src/ubi.rs: read eraseblock_size with leb_size fallback")
+          elif 'read_sysfs_u64(base, "eraseblock_size")' in s:
+              print("src/ubi.rs already reads eraseblock_size")
+          else:
+              raise SystemExit("Unexpected src/ubi.rs leb_size block; please inspect upstream")
+          PY
           if [ "$RUN_TESTS" = "true" ]; then
             cargo test
           fi
