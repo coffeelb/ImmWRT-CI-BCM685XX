@@ -57,14 +57,18 @@ jobs:
           sudo apt-get -yqq update
           sudo apt-get install -y --no-install-recommends \
             bc bison device-tree-compiler flex gcc-aarch64-linux-gnu \
-            libgnutls28-dev libssl-dev python3-pyelftools python3-setuptools \
-            swig uuid-dev zip
+            gcc-mingw-w64-x86-64 libgnutls28-dev libssl-dev python3-pyelftools \
+            python3-setuptools swig uuid-dev zip
 
-          rustup toolchain install stable --target aarch64-unknown-linux-musl
+          rustup toolchain install stable --target \
+            aarch64-unknown-linux-musl \
+            x86_64-pc-windows-gnu \
+            x86_64-unknown-linux-musl
           rustup default stable
           rustc --version
           cargo --version
           aarch64-linux-gnu-gcc --version | head -n 1
+          x86_64-w64-mingw32-gcc --version | head -n 1
 
       - name: Clone Upstream Repositories
         run: |
@@ -89,7 +93,7 @@ jobs:
           echo "MIGRATION_HASH=$(git -C src/bcm685xx-migration-tools rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "UBOOT_HASH=$(git -C src/bcm685xx-uboot rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
-      - name: Build bcm685xx-factory (aarch64-musl)
+      - name: Build bcm685xx-factory (Router ARM64 + PC Windows/Linux)
         working-directory: src/bcm685xx-factory
         run: |
           set -euo pipefail
@@ -97,6 +101,9 @@ jobs:
             cargo test
           fi
           cargo build --release --target aarch64-unknown-linux-musl
+          cargo build --release --target x86_64-pc-windows-gnu
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+            cargo build --release --target x86_64-unknown-linux-musl
 
       - name: Build bcm685xx-migration-tools (aarch64-musl)
         working-directory: src/bcm685xx-migration-tools
@@ -119,13 +126,26 @@ jobs:
           set -euo pipefail
           mkdir -p release
           cp src/bcm685xx-factory/target/aarch64-unknown-linux-musl/release/bcm685xx-factory release/
+          cp src/bcm685xx-factory/target/x86_64-pc-windows-gnu/release/bcm685xx-factory.exe release/bcm685xx-factory-windows-x86_64.exe
+          cp src/bcm685xx-factory/target/x86_64-unknown-linux-musl/release/bcm685xx-factory release/bcm685xx-factory-linux-x86_64
           cp src/bcm685xx-migration-tools/target/aarch64-unknown-linux-musl/release/bcm685xx-migration-tools release/
           cp src/bcm685xx-uboot/build/u-boot.bin release/
-          chmod +x release/bcm685xx-factory release/bcm685xx-migration-tools
+          chmod +x \
+            release/bcm685xx-factory \
+            release/bcm685xx-factory-linux-x86_64 \
+            release/bcm685xx-migration-tools
 
-          file release/bcm685xx-factory release/bcm685xx-migration-tools release/u-boot.bin
+          file \
+            release/bcm685xx-factory \
+            release/bcm685xx-factory-windows-x86_64.exe \
+            release/bcm685xx-factory-linux-x86_64 \
+            release/bcm685xx-migration-tools \
+            release/u-boot.bin
           file release/bcm685xx-factory | grep -q "ARM aarch64.*statically linked"
+          file release/bcm685xx-factory-windows-x86_64.exe | grep -q "PE32+ executable.*x86-64.*MS Windows"
+          file release/bcm685xx-factory-linux-x86_64 | grep -q "x86-64.*static"
           file release/bcm685xx-migration-tools | grep -q "ARM aarch64.*statically linked"
+          ./release/bcm685xx-factory-linux-x86_64 --version
 
           python3 - release/u-boot.bin <<'PY'
           import struct, sys
@@ -155,8 +175,19 @@ jobs:
 
           (
             cd release
-            sha256sum bcm685xx-factory bcm685xx-migration-tools u-boot.bin | tee SHA256SUMS.txt
-            zip -q tewa-1108v-flash-kit.zip bcm685xx-factory bcm685xx-migration-tools u-boot.bin SHA256SUMS.txt
+            sha256sum \
+              bcm685xx-factory \
+              bcm685xx-factory-windows-x86_64.exe \
+              bcm685xx-factory-linux-x86_64 \
+              bcm685xx-migration-tools \
+              u-boot.bin | tee SHA256SUMS.txt
+            zip -q tewa-1108v-flash-kit.zip \
+              bcm685xx-factory \
+              bcm685xx-factory-windows-x86_64.exe \
+              bcm685xx-factory-linux-x86_64 \
+              bcm685xx-migration-tools \
+              u-boot.bin \
+              SHA256SUMS.txt
           )
 
           {
@@ -172,6 +203,8 @@ jobs:
           name: TEWA-1108V-Tools-${{ env.BUILD_DATE }}
           files: |
             release/bcm685xx-factory
+            release/bcm685xx-factory-windows-x86_64.exe
+            release/bcm685xx-factory-linux-x86_64
             release/bcm685xx-migration-tools
             release/u-boot.bin
             release/SHA256SUMS.txt
@@ -185,10 +218,12 @@ jobs:
             - `bcm685xx-uboot`：https://github.com/crysister/bcm685xx-uboot (`${{ env.UBOOT_REF }}` @ `${{ env.UBOOT_HASH }}`，`${{ env.UBOOT_DEFCONFIG }}`)
 
             ### 文件说明
-            - `bcm685xx-factory`：`aarch64-unknown-linux-musl` 静态可执行文件（光猫原厂系统内备份 `factory.bin` 与原厂分区）
-            - `bcm685xx-migration-tools`：`aarch64-unknown-linux-musl` 静态可执行文件（免拆机迁移工具，3333 端口 Web 向导）
+            - `bcm685xx-factory`：**路由器版**（`aarch64-unknown-linux-musl` 静态可执行文件，在光猫原厂/ImmortalWrt 内一键 `backup` 备份 `factory.bin`）
+            - `bcm685xx-factory-windows-x86_64.exe`：**Windows PC 离线版**（免运行库单文件，在 CMD/PowerShell 中离线 `build` / `inspect` / `extract` / `unpack-ubifs`）
+            - `bcm685xx-factory-linux-x86_64`：**Linux PC 离线版**（`x86_64-unknown-linux-musl` 静态可执行文件）
+            - `bcm685xx-migration-tools`：**路由器版**（`aarch64-unknown-linux-musl` 静态可执行文件，免拆机迁移工具，3333 端口 Web 向导）
             - `u-boot.bin`：TEWA-1108V 专用 U-Boot 2026.07（不死 Web 恢复 `192.168.1.1`，支持四口含 2.5G 与双系统切换）
-            - `tewa-1108v-flash-kit.zip`：以上三文件 + `SHA256SUMS.txt` 一键打包
+            - `tewa-1108v-flash-kit.zip`：以上全部文件 + `SHA256SUMS.txt` 一键打包
 
             ### SHA-256
             ```text
