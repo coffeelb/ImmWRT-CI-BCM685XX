@@ -103,6 +103,78 @@ jobs:
         working-directory: src/bcm685xx-factory
         run: |
           set -euo pipefail
+          # Upstream fix: detect_peb_size previously checked 64 KiB first with
+          # `starts_with(b"UBI#") || ...`, causing 128 KiB NAND dumps to be truncated to 64 KiB.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/ubi.rs")
+          s = p.read_text(encoding="utf-8")
+          old = """pub fn parse_ubi_image(image: &[u8]) -> Result<UbiImage, String> {
+              let peb_size = (16..=20)
+                  .map(|n| 1usize << n)
+                  .find(|&s| {
+                      image.len() >= s * 2
+                          && image.len() % s == 0
+                          && (image.starts_with(b"UBI#") || image.get(s..s + 4) == Some(b"UBI#"))
+                  })
+                  .ok_or_else(|| "cannot determine UBI PEB erase-block size (expected 64 KiB..1 MiB)".to_string())?;"""
+          new = """fn detect_peb_size(image: &[u8]) -> Result<usize, String> {
+              const STEP: usize = 1 << 16;
+              let mut ec_offsets: Vec<usize> = Vec::new();
+              let mut off = 0usize;
+              while off + 64 <= image.len() {
+                  let hdr = &image[off..off + 64];
+                  if hdr.starts_with(b"UBI#") && hdr[4] == 1 {
+                      if let Ok(crc) = be32(hdr, 60) {
+                          if check_ubi_crc(&hdr[..60], crc).is_ok() {
+                              ec_offsets.push(off);
+                          }
+                      }
+                  }
+                  off += STEP;
+              }
+              if ec_offsets.is_empty() {
+                  return Err("cannot find any valid UBI EC headers in image".to_string());
+              }
+              let gcd = |mut a: usize, mut b: usize| -> usize {
+                  while b != 0 {
+                      let t = a % b;
+                      a = b;
+                      b = t;
+                  }
+                  a
+              };
+              let mut g = 0usize;
+              for w in ec_offsets.windows(2) {
+                  g = gcd(g, w[1] - w[0]);
+              }
+              for &o in &ec_offsets {
+                  g = gcd(g, o);
+              }
+              (16..=20)
+                  .rev()
+                  .map(|n| 1usize << n)
+                  .find(|&s| {
+                      image.len() >= s * 2
+                          && image.len() % s == 0
+                          && (g == 0 || g % s == 0)
+                          && ec_offsets.iter().all(|&o| o % s == 0)
+                  })
+                  .ok_or_else(|| {
+                      "cannot determine UBI PEB erase-block size (expected 64 KiB..1 MiB)".to_string()
+                  })
+          }
+
+          pub fn parse_ubi_image(image: &[u8]) -> Result<UbiImage, String> {
+              let peb_size = detect_peb_size(image)?;"""
+          if old in s:
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+              print("Patched src/ubi.rs: fixed 128 KiB+ UBI PEB size detection")
+          elif "fn detect_peb_size" in s:
+              print("src/ubi.rs already has detect_peb_size")
+          else:
+              raise SystemExit("Unexpected src/ubi.rs peb_size block; please inspect upstream")
+          PY
           if [ "$RUN_TESTS" = "true" ]; then
             cargo test
           fi
@@ -226,6 +298,82 @@ jobs:
             git clone "https://github.com/crysister/bcm685xx-factory.git" src/bcm685xx-factory
             git -C src/bcm685xx-factory checkout "$FACTORY_REF"
           }
+
+      - name: Patch bcm685xx-factory UBI PEB Detection
+        working-directory: src/bcm685xx-factory
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("src/ubi.rs")
+          s = p.read_text(encoding="utf-8")
+          old = """pub fn parse_ubi_image(image: &[u8]) -> Result<UbiImage, String> {
+              let peb_size = (16..=20)
+                  .map(|n| 1usize << n)
+                  .find(|&s| {
+                      image.len() >= s * 2
+                          && image.len() % s == 0
+                          && (image.starts_with(b"UBI#") || image.get(s..s + 4) == Some(b"UBI#"))
+                  })
+                  .ok_or_else(|| "cannot determine UBI PEB erase-block size (expected 64 KiB..1 MiB)".to_string())?;"""
+          new = """fn detect_peb_size(image: &[u8]) -> Result<usize, String> {
+              const STEP: usize = 1 << 16;
+              let mut ec_offsets: Vec<usize> = Vec::new();
+              let mut off = 0usize;
+              while off + 64 <= image.len() {
+                  let hdr = &image[off..off + 64];
+                  if hdr.starts_with(b"UBI#") && hdr[4] == 1 {
+                      if let Ok(crc) = be32(hdr, 60) {
+                          if check_ubi_crc(&hdr[..60], crc).is_ok() {
+                              ec_offsets.push(off);
+                          }
+                      }
+                  }
+                  off += STEP;
+              }
+              if ec_offsets.is_empty() {
+                  return Err("cannot find any valid UBI EC headers in image".to_string());
+              }
+              let gcd = |mut a: usize, mut b: usize| -> usize {
+                  while b != 0 {
+                      let t = a % b;
+                      a = b;
+                      b = t;
+                  }
+                  a
+              };
+              let mut g = 0usize;
+              for w in ec_offsets.windows(2) {
+                  g = gcd(g, w[1] - w[0]);
+              }
+              for &o in &ec_offsets {
+                  g = gcd(g, o);
+              }
+              (16..=20)
+                  .rev()
+                  .map(|n| 1usize << n)
+                  .find(|&s| {
+                      image.len() >= s * 2
+                          && image.len() % s == 0
+                          && (g == 0 || g % s == 0)
+                          && ec_offsets.iter().all(|&o| o % s == 0)
+                  })
+                  .ok_or_else(|| {
+                      "cannot determine UBI PEB erase-block size (expected 64 KiB..1 MiB)".to_string()
+                  })
+          }
+
+          pub fn parse_ubi_image(image: &[u8]) -> Result<UbiImage, String> {
+              let peb_size = detect_peb_size(image)?;"""
+          if old in s:
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+              print("Patched src/ubi.rs: fixed 128 KiB+ UBI PEB size detection")
+          elif "fn detect_peb_size" in s:
+              print("src/ubi.rs already has detect_peb_size")
+          else:
+              raise SystemExit("Unexpected src/ubi.rs peb_size block; please inspect upstream")
+          PY
 
       - name: Build & Smoke-Test Windows Native Static Binary
         working-directory: src/bcm685xx-factory
